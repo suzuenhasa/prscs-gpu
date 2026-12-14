@@ -78,6 +78,48 @@ __host__ __device__ static double rand_gig_half(uint64_t& s, double a_gig, doubl
     return res;
 }
 
+// Pure FP32 device samplers (ZERO .f64 PTX instructions — avoids RTX 1/32 FP64 throttle!)
+__device__ __forceinline__ float rand_u01_f(uint64_t& s) {
+    return (static_cast<float>(static_cast<uint32_t>(splitmix64(s) >> 40)) + 0.5f) * (1.0f / 16777216.0f);
+}
+__device__ __forceinline__ float rand_normal_f(uint64_t& s) {
+    float u1 = rand_u01_f(s);
+    float u2 = rand_u01_f(s);
+    return sqrtf(-2.0f * logf(u1)) * __cosf(6.283185307f * u2);
+}
+__device__ static float rand_gamma_f(uint64_t& s, float shape, float rate) {
+    float d = shape - (1.0f / 3.0f);
+    float c = rsqrtf(9.0f * d);
+    for (int tries = 0; tries < 64; ++tries) {
+        float x = rand_normal_f(s);
+        float v = 1.0f + c * x;
+        if (v <= 0.0f) continue;
+        v = v * v * v;
+        float u = rand_u01_f(s);
+        float x2 = x * x;
+        if (u < 1.0f - 0.0331f * x2 * x2) return (d * v) / rate;
+        if (logf(u) < 0.5f * x2 + d * (1.0f - v + logf(v))) return (d * v) / rate;
+    }
+    return shape / rate;
+}
+__device__ static float rand_gig_half_f(uint64_t& s, float a_gig, float b_gig) {
+    if (a_gig < 1e-12f) a_gig = 1e-12f;
+    if (b_gig < 1e-12f) {
+        float z = rand_normal_f(s);
+        return fmaxf(1e-8f, (z * z) / a_gig);
+    }
+    float mu = sqrtf(a_gig / b_gig);
+    float lam = a_gig;
+    float z = rand_normal_f(s);
+    float v = z * z;
+    float w = mu * v;
+    float x1 = mu + (mu * w) / (2.0f * lam) - (mu / (2.0f * lam)) * sqrtf(4.0f * lam * w + w * w);
+    float u = rand_u01_f(s);
+    float y = (u <= mu / (mu + x1)) ? x1 : (mu * mu / x1);
+    float res = 1.0f / fmaxf(1e-12f, y);
+    return fminf(1e4f, fmaxf(1e-8f, res));
+}
+
 // ============================================================================
 // CORE GPU KERNEL: 100% Shared-Memory Packed Lower-Triangular Cholesky + Gibbs!
 //   - For p <= 128: lower triangle (8,256 floats = 32.25 KB) fits 100% in SMEM!
@@ -92,6 +134,7 @@ __device__ __forceinline__ int tri_idx(int r, int c) {
     return ((r * (r + 1)) >> 1) + c;
 }
 
+template <bool USE_HILO>
 __global__ void gpu_prscs_block_step_kernel(const int32_t* __restrict__ d_blk_p,
                                             const int32_t* __restrict__ d_blk_snp_off,
                                             const uint64_t* __restrict__ d_blk_mat_off,
@@ -187,7 +230,8 @@ __global__ void gpu_prscs_block_step_kernel(const int32_t* __restrict__ d_blk_p,
         const float noise_sd = sqrtf(sigma2 / n_gwas);
         for (int i = tid; i < p; i += GIBBS_THREADS) {
             uint64_t rng = d_rng[soff + i];
-            s_vec[i] += noise_sd * static_cast<float>(rand_normal(rng));
+            float z = USE_HILO ? rand_normal_f(rng) : static_cast<float>(rand_normal(rng));
+            s_vec[i] += noise_sd * z;
             d_rng[soff + i] = rng;
         }
         __syncthreads();
@@ -247,7 +291,8 @@ __global__ void gpu_prscs_block_step_kernel(const int32_t* __restrict__ d_blk_p,
         const float noise_sd = sqrtf(sigma2 / n_gwas);
         for (int i = tid; i < p; i += GIBBS_THREADS) {
             uint64_t rng = d_rng[soff + i];
-            s_vec[i] += noise_sd * static_cast<float>(rand_normal(rng));
+            float z = USE_HILO ? rand_normal_f(rng) : static_cast<float>(rand_normal(rng));
+            s_vec[i] += noise_sd * z;
             d_rng[soff + i] = rng;
         }
         __syncthreads();
@@ -277,15 +322,25 @@ __global__ void gpu_prscs_block_step_kernel(const int32_t* __restrict__ d_blk_p,
 
         // Exact GIG(+1/2, 2*delta, N*beta^2/sigma2) & Gamma(a+b, psi + phi)
         uint64_t rng = d_rng[soff + i];
-        double del_i = static_cast<double>(d_delta[soff + i]);
-        double b_gig = static_cast<double>(n_gwas) * static_cast<double>(bi) * static_cast<double>(bi) / static_cast<double>(sigma2);
-        double psi_new = rand_gig_half(rng, 2.0 * del_i, b_gig);
-        double del_new = rand_gamma(rng, static_cast<double>(a_plus_b), psi_new + static_cast<double>(phi));
+        float psi_out, del_out;
+        if constexpr (USE_HILO) {
+            float del_i = d_delta[soff + i];
+            float b_gig = (n_gwas * bi * bi) / sigma2;
+            psi_out = rand_gig_half_f(rng, 2.0f * del_i, b_gig);
+            del_out = rand_gamma_f(rng, a_plus_b, psi_out + phi);
+        } else {
+            double del_i = static_cast<double>(d_delta[soff + i]);
+            double b_gig = static_cast<double>(n_gwas) * static_cast<double>(bi) * static_cast<double>(bi) / static_cast<double>(sigma2);
+            double psi_new = rand_gig_half(rng, 2.0 * del_i, b_gig);
+            double del_new = rand_gamma(rng, static_cast<double>(a_plus_b), psi_new + static_cast<double>(phi));
+            psi_out = static_cast<float>(psi_new);
+            del_out = static_cast<float>(del_new);
+        }
         d_rng[soff + i] = rng;
 
-        d_psi[soff + i] = static_cast<float>(psi_new);
-        d_delta[soff + i] = static_cast<float>(del_new);
-        my_dsum += static_cast<float>(del_new);
+        d_psi[soff + i] = psi_out;
+        d_delta[soff + i] = del_out;
+        my_dsum += del_out;
     }
 
     s_red1[tid] = my_quad;
@@ -368,11 +423,19 @@ PrscsStats gpu_run_prscs(const LdBlockData& data,
         int do_acc = (it >= params.n_burnin && ((it - params.n_burnin) % params.thin == 0)) ? 1 : 0;
         if (do_acc) ++n_accum;
 
-        gpu_prscs_block_step_kernel<<<K, GIBBS_THREADS>>>(
-            d_blk_p, d_blk_soff, d_blk_moff, d_ld, d_bhat, d_Lws,
-            d_beta, d_bpost, d_psi, d_delta, d_quad, d_dsum, d_rng,
-            K, static_cast<float>(params.n_gwas), static_cast<float>(sigma2),
-            static_cast<float>(phi), static_cast<float>(params.a + params.b), do_acc);
+        if (params.use_hilo) {
+            gpu_prscs_block_step_kernel<true><<<K, GIBBS_THREADS>>>(
+                d_blk_p, d_blk_soff, d_blk_moff, d_ld, d_bhat, d_Lws,
+                d_beta, d_bpost, d_psi, d_delta, d_quad, d_dsum, d_rng,
+                K, static_cast<float>(params.n_gwas), static_cast<float>(sigma2),
+                static_cast<float>(phi), static_cast<float>(params.a + params.b), do_acc);
+        } else {
+            gpu_prscs_block_step_kernel<false><<<K, GIBBS_THREADS>>>(
+                d_blk_p, d_blk_soff, d_blk_moff, d_ld, d_bhat, d_Lws,
+                d_beta, d_bpost, d_psi, d_delta, d_quad, d_dsum, d_rng,
+                K, static_cast<float>(params.n_gwas), static_cast<float>(sigma2),
+                static_cast<float>(phi), static_cast<float>(params.a + params.b), do_acc);
+        }
 
         // Update global sigma2 & phi-auto every 5 iterations (exact & avoids per-iter host sync stall!)
         if ((it + 1) % 5 == 0 || it + 1 == params.n_iter) {

@@ -65,6 +65,7 @@ int run_validate_1kg(const prscs::CliArgs& args) {
     p.phi = -1.0; // PRS-CS-auto!
     p.n_iter = 1000;
     p.n_burnin = 500;
+    p.use_hilo = (args.get("precision", "fp64") == "hilo");
 
     std::vector<float> b_gpu, b_cpu;
     prscs::gpu_run_prscs(val.blocks, p, b_gpu); // warmup
@@ -133,6 +134,7 @@ int run_genome_bench(const prscs::CliArgs& args) {
     prm.phi = -1.0; // PRS-CS-auto
     prm.n_iter = iters;
     prm.n_burnin = iters / 2;
+    prm.use_hilo = (args.get("precision", "fp64") == "hilo");
 
     // Warmup
     {
@@ -170,8 +172,8 @@ int run_genome_bench(const prscs::CliArgs& args) {
     double gpu_k_s = gst.ms_gpu_gibbs * 1e-3;
     double gpu_t_s = gst.ms_total * 1e-3;
 
-    std::printf("\n=== prscs-gpu GENOME-WIDE BENCHMARK (%d LD blocks x %d SNPs = %d SNPs, %d Gibbs iters) ===\n",
-                K, P, d.total_snps, iters);
+    std::printf("\n=== prscs-gpu [%s] GENOME-WIDE BENCHMARK (%d LD blocks x %d SNPs = %d SNPs, %d Gibbs iters) ===\n",
+                prm.use_hilo ? "hilo" : "fp64", K, P, d.total_snps, iters);
     std::printf("  Total Cholesky Facs : %d (%.2fM x %dx%d blocks)\n", K * iters, (K * iters) / 1e6, P, P);
     std::printf("  GPU Gibbs Kernel    : %.2f s (%.1f ms) -> %.0f Cholesky-Gibbs steps/s\n",
                 gpu_k_s, gst.ms_gpu_gibbs, static_cast<double>(K * iters) / gpu_k_s);

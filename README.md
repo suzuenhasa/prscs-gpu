@@ -54,6 +54,7 @@ make -j4
 
 # Genome-wide 1,703 LD-block benchmark vs 1T & 8T CPU C++
 ./prscs-gpu bench --blocks 1703 --block-size 128 --iters 1000
+./prscs-gpu bench --blocks 1703 --block-size 128 --iters 1000 --precision hilo  # Pure FP32 RNG (0 .f64 PTX ops, ~10% faster on RTX)
 ```
 
 ## License

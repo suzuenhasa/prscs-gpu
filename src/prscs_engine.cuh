@@ -27,6 +27,7 @@ struct PrscsParams {
     int n_burnin = 500;       // burn-in iterations
     int thin = 1;             // thinning interval
     uint64_t seed = 20261213ULL;
+    bool use_hilo = false;    // pure FP32/Hi-Lo GPU RNG kernel (0 .f64 PTX ops!)
 };
 
 struct PrscsStats {
