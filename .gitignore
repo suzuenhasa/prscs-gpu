@@ -1,0 +1,6 @@
+build/
+prscs-gpu
+*.o
+*.vcf
+*.vcf.gz
+__pycache__/
